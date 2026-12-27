@@ -1,0 +1,39 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Deterministic Worker 3 Marching Cubes and 3-level STL smoothing configuration.",
+  "connected_components": {
+    "mode": "largest",
+    "connectivity": 26,
+    "min_voxels": 1,
+    "min_fraction_of_total": 0.0
+  },
+  "marching_cubes": {
+    "level": 0.5,
+    "binary_threshold": 0.5,
+    "pad_voxels": 1,
+    "allow_degenerate": false
+  },
+  "smoothing_levels": [
+    {
+      "name": "raw",
+      "method": "none",
+      "iterations": 0,
+      "lambd": 0.0,
+      "mu": 0.0
+    },
+    {
+      "name": "light",
+      "method": "taubin",
+      "iterations": 10,
+      "lambd": 0.5,
+      "mu": -0.53
+    },
+    {
+      "name": "moderate",
+      "method": "taubin",
+      "iterations": 30,
+      "lambd": 0.5,
+      "mu": -0.53
+    }
+  ]
+}

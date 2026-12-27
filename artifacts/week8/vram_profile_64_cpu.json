@@ -1,0 +1,38 @@
+{
+  "amp_requested": false,
+  "backward_sec": 2.9717,
+  "batch_size": 1,
+  "cuda_available": false,
+  "device": "cpu",
+  "dropout_p": 0.2,
+  "fallback_note": "CUDA is unavailable; measured CPU process RSS delta and timing only. Run this script on a CUDA GPU for actual VRAM measurements.",
+  "forward_sec": 0.8519,
+  "in_channels": 5,
+  "loss_value": 0.7062848806381226,
+  "out_channels": 1,
+  "output_shape": [
+    1,
+    1,
+    64,
+    64,
+    64
+  ],
+  "rss_after_mib": 1034.68,
+  "rss_before_mib": 440.58,
+  "rss_delta_mib": 594.1,
+  "spatial_shape": [
+    64,
+    64,
+    64
+  ],
+  "static_memory_estimate": {
+    "adamw_states_fp32_mib": 327.72,
+    "grads_fp32_mib": 163.86,
+    "params_fp32_mib": 163.86,
+    "total_static_training_fp32_mib": 655.43
+  },
+  "status": "ok_cpu_fallback",
+  "step_sec": 0.2839,
+  "trainable_params": 42954465,
+  "use_cin": false
+}

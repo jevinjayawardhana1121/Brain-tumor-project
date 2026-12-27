@@ -1,0 +1,21 @@
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Raw medical imaging data (strictly read-only, never commit)
+data/raw/
+data/raw/*
+
+# Large model checkpoints, binary meshes, and local smoke-test outputs
+*.pt
+*.pth
+*.ckpt
+*.stl
+*.npy
+*.nii
+*.nii.gz
+artifacts/phase3_branch_c/smoke_test/
