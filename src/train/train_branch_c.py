@@ -1,8 +1,9 @@
 """Phase 3: Branch C (4-channel MRI-only baseline) training loop.
 
 Uses ``ResUNet3D(in_channels=4, out_channels=1)``, combined ``Dice + BCEWithLogitsLoss``,
-``AdamW``, fixed random seed (default ``42``), SHA-256 manifest verification, and
-best-validation-Dice checkpointing. Keeps ``data/raw/`` strictly read-only.
+``AdamW``, fixed random seed (default ``42``), SHA-256 manifest verification,
+checkpoint resume support, and best-validation-Dice checkpointing. Keeps ``data/raw/``
+strictly read-only.
 """
 
 from __future__ import annotations
@@ -14,13 +15,18 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Sequence, cast
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader
+
+if __package__ in (None, ""):
+    _repo_root = Path(__file__).resolve().parents[2]
+    if str(_repo_root) not in sys.path:
+        sys.path.insert(0, str(_repo_root))
 
 from src.data.brats_dataset import (
     BRANCH_C_CHANNEL_ORDER,
@@ -30,7 +36,7 @@ from src.data.brats_dataset import (
 )
 from src.eval.metrics import compute_dice
 from src.models.i3d_inflation import inflate_resnet18_encoder_into_unet3d
-from src.models.unet3d import ResUNet3D
+from src.models.unet3d import NormType, ResUNet3D
 from src.utils.reproducibility import (
     assert_not_under_raw_data,
     get_git_info,
@@ -96,7 +102,7 @@ class BranchCTrainConfig:
     bce_weight: float = 0.5
     crop_shape: tuple[int, int, int] = (128, 128, 128)
     dropout_p: float = 0.2
-    norm_type: str = "instance"
+    norm_type: NormType = "instance"
     amp: bool = False
     device: str = "auto"
     num_workers: int = 0
@@ -105,6 +111,7 @@ class BranchCTrainConfig:
     resnet18_weights: str | None = None
     smoke_test: bool = False
     threshold: float = 0.5
+    resume: str | None = None
 
 
 def _resolve_device(pref: str) -> torch.device:
@@ -119,43 +126,147 @@ def _resolve_device(pref: str) -> torch.device:
     raise ValueError(f"Unsupported device: {pref!r}")
 
 
+def _resolve_resume_path(resume_arg: str, output_dir: Path) -> Path:
+    if resume_arg.strip().lower() == "auto":
+        candidate = output_dir / "last_checkpoint.pt"
+        if not candidate.is_file():
+            raise FileNotFoundError(f"--resume auto requested, but checkpoint not found: {candidate}")
+        return candidate
+    path = Path(resume_arg)
+    if not path.is_file():
+        raise FileNotFoundError(f"Resume checkpoint not found: {path}")
+    return path
+
+
 def _save_checkpoint(
     path: Path,
     *,
     model: ResUNet3D,
     optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    scaler: torch.amp.GradScaler,
     epoch: int,
     val_dice: float,
+    best_val_dice: float,
+    best_epoch: int,
     manifest_sha256: str,
     cfg: BranchCTrainConfig,
     cfg_sha256: str,
 ) -> None:
     assert_not_under_raw_data(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "branch": "branch_c",
-            "epoch": int(epoch),
-            "val_dice": float(val_dice),
-            "manifest_sha256": manifest_sha256,
-            "config": asdict(cfg),
-            "config_sha256": cfg_sha256,
-            "in_channels": model.in_channels,
-            "out_channels": model.out_channels,
-            "norm_type": model.norm_type,
-            "dropout_p": model.dropout_p,
-            "crop_shape": list(cfg.crop_shape),
-            "channel_order": list(BRANCH_C_CHANNEL_ORDER),
-            "seed": cfg.seed,
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-        },
-        path,
-    )
+    payload = {
+        "branch": "branch_c",
+        "epoch": int(epoch),
+        "val_dice": float(val_dice),
+        "best_val_dice": float(best_val_dice),
+        "best_epoch": int(best_epoch),
+        "manifest_sha256": manifest_sha256,
+        "config": asdict(cfg),
+        "config_sha256": cfg_sha256,
+        "in_channels": model.in_channels,
+        "out_channels": model.out_channels,
+        "norm_type": model.norm_type,
+        "dropout_p": model.dropout_p,
+        "crop_shape": list(cfg.crop_shape),
+        "channel_order": list(BRANCH_C_CHANNEL_ORDER),
+        "seed": cfg.seed,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
+        "scaler_state_dict": scaler.state_dict(),
+    }
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp_path)
+    tmp_path.replace(path)
+
+
+def _write_history_files(
+    *,
+    output_dir: Path,
+    history: list[dict[str, float | int]],
+    manifest_sha256: str,
+    cfg_sha256: str,
+    cfg: BranchCTrainConfig,
+    device: torch.device,
+    use_amp: bool,
+    best_epoch: int,
+    best_val_dice: float,
+    best_ckpt_path: Path,
+    last_ckpt_path: Path,
+    completed: bool,
+) -> None:
+    if not history:
+        return
+    csv_path = output_dir / "metrics_history.csv"
+    tmp_csv = csv_path.with_suffix(".csv.tmp")
+    with tmp_csv.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(history[0].keys()))
+        writer.writeheader()
+        writer.writerows(history)
+    tmp_csv.replace(csv_path)
+
+    summary: dict[str, object] = {
+        "branch": "branch_c",
+        "smoke_test": cfg.smoke_test,
+        "completed": completed,
+        "manifest_sha256": manifest_sha256,
+        "config_sha256": cfg_sha256,
+        "device": str(device),
+        "amp_active": use_amp,
+        "epochs_completed": int(history[-1]["epoch"]),
+        "target_epochs": int(cfg.epochs),
+        "best_epoch": best_epoch,
+        "best_val_dice": best_val_dice,
+        "best_checkpoint": best_ckpt_path.as_posix(),
+        "last_checkpoint": last_ckpt_path.as_posix(),
+        "history": history,
+        "updated_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    if completed:
+        summary["completed_utc"] = summary["updated_utc"]
+    write_json(output_dir / "metrics_history.json", summary)
+
+
+def _load_existing_history(output_dir: Path, up_to_epoch: int) -> list[dict[str, float | int]]:
+    csv_path = output_dir / "metrics_history.csv"
+    if not csv_path.is_file():
+        return []
+    rows: list[dict[str, float | int]] = []
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for raw in reader:
+            ep = int(raw["epoch"])
+            if ep <= up_to_epoch:
+                rows.append(
+                    {
+                        "epoch": ep,
+                        "train_loss": float(raw["train_loss"]),
+                        "train_dice": float(raw["train_dice"]),
+                        "val_loss": float(raw["val_loss"]),
+                        "val_dice": float(raw["val_dice"]),
+                        "lr": float(raw["lr"]),
+                        "epoch_sec": float(raw["epoch_sec"]),
+                    }
+                )
+    return rows
 
 
 def train_branch_c(cfg: BranchCTrainConfig) -> dict[str, object]:
     """Run reproducible Branch C training and return the final run summary dict."""
+    if cfg.epochs < 1:
+        raise ValueError(f"epochs must be >= 1, got {cfg.epochs}")
+    if cfg.batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {cfg.batch_size}")
+    if cfg.lr <= 0.0:
+        raise ValueError(f"lr must be > 0, got {cfg.lr}")
+    if cfg.weight_decay < 0.0:
+        raise ValueError(f"weight_decay must be >= 0, got {cfg.weight_decay}")
+    if not (0.0 < cfg.threshold < 1.0):
+        raise ValueError(f"threshold must be in (0, 1), got {cfg.threshold}")
+    if cfg.norm_type not in ("instance", "group", "batch"):
+        raise ValueError(f"Unsupported norm_type: {cfg.norm_type!r}")
+
     output_dir = Path(cfg.output_dir)
     assert_not_under_raw_data(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -187,29 +298,10 @@ def train_branch_c(cfg: BranchCTrainConfig) -> dict[str, object]:
     assert train_ds.manifest_sha256 == val_ds.manifest_sha256
     manifest_sha256 = train_ds.manifest_sha256
 
-    gen = torch.Generator().manual_seed(cfg.seed)
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=cfg.batch_size,
-        shuffle=True,
-        num_workers=cfg.num_workers,
-        collate_fn=collate_case_batch,
-        generator=gen,
-        pin_memory=(device.type == "cuda"),
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=1,
-        shuffle=False,
-        num_workers=cfg.num_workers,
-        collate_fn=collate_case_batch,
-        pin_memory=(device.type == "cuda"),
-    )
-
     model = ResUNet3D(
         in_channels=4,
         out_channels=1,
-        norm_type=cfg.norm_type,  # type: ignore[arg-type]
+        norm_type=cfg.norm_type,
         dropout_p=cfg.dropout_p,
     ).to(device)
 
@@ -231,6 +323,38 @@ def train_branch_c(cfg: BranchCTrainConfig) -> dict[str, object]:
     )
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
+    start_epoch = 1
+    best_val_dice = -1.0
+    best_epoch = -1
+    history: list[dict[str, float | int]] = []
+    resumed_from: str | None = None
+
+    if cfg.resume:
+        ckpt_path = _resolve_resume_path(cfg.resume, output_dir)
+        ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+        ckpt_manifest = ckpt.get("manifest_sha256")
+        if ckpt_manifest and ckpt_manifest != manifest_sha256:
+            raise ValueError(
+                f"Manifest SHA-256 mismatch on resume: checkpoint={ckpt_manifest}, current={manifest_sha256}"
+            )
+        model.load_state_dict(ckpt["model_state_dict"])
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        if "scheduler_state_dict" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+        if "scaler_state_dict" in ckpt:
+            scaler.load_state_dict(ckpt["scaler_state_dict"])
+
+        last_completed_epoch = int(ckpt.get("epoch", 0))
+        start_epoch = last_completed_epoch + 1
+        best_val_dice = float(ckpt.get("best_val_dice", ckpt.get("val_dice", -1.0)))
+        best_epoch = int(ckpt.get("best_epoch", last_completed_epoch if best_val_dice >= 0 else -1))
+        history = _load_existing_history(output_dir, up_to_epoch=last_completed_epoch)
+        resumed_from = ckpt_path.as_posix()
+        print(
+            f"Resumed from {resumed_from} at epoch {start_epoch} "
+            f"(target epochs={cfg.epochs}, best_val_dice={best_val_dice:.4f} @ epoch {best_epoch})"
+        )
+
     cfg_dict = asdict(cfg)
     cfg_sha256 = hash_config(cfg_dict)
     run_meta: dict[str, object] = {
@@ -239,6 +363,8 @@ def train_branch_c(cfg: BranchCTrainConfig) -> dict[str, object]:
         "config": cfg_dict,
         "config_sha256": cfg_sha256,
         "manifest_sha256": manifest_sha256,
+        "resumed_from": resumed_from,
+        "start_epoch": start_epoch,
         "train_cases": len(train_ds),
         "val_cases": len(val_ds),
         "device": str(device),
@@ -252,21 +378,62 @@ def train_branch_c(cfg: BranchCTrainConfig) -> dict[str, object]:
     }
     write_json(output_dir / "train_config.json", run_meta)
 
-    history: list[dict[str, float | int]] = []
-    best_val_dice = -1.0
-    best_epoch = -1
     best_ckpt_path = output_dir / "best_checkpoint.pt"
     last_ckpt_path = output_dir / "last_checkpoint.pt"
 
-    for epoch in range(1, cfg.epochs + 1):
+    if start_epoch > cfg.epochs:
+        print(
+            f"Checkpoint already at epoch {start_epoch - 1}, which meets or exceeds "
+            f"target --epochs {cfg.epochs}. Nothing new to run."
+        )
+        return {
+            "branch": "branch_c",
+            "smoke_test": cfg.smoke_test,
+            "completed": True,
+            "manifest_sha256": manifest_sha256,
+            "config_sha256": cfg_sha256,
+            "device": str(device),
+            "amp_active": use_amp,
+            "best_epoch": best_epoch,
+            "best_val_dice": best_val_dice,
+            "best_checkpoint": best_ckpt_path.as_posix(),
+            "last_checkpoint": last_ckpt_path.as_posix(),
+            "history": history,
+        }
+
+    for epoch in range(start_epoch, cfg.epochs + 1):
         t0 = time.perf_counter()
+        # Epoch-aware generator seed so resumed sessions don't repeat the exact same shuffle
+        gen = torch.Generator().manual_seed(cfg.seed + epoch)
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=cfg.batch_size,
+            shuffle=True,
+            num_workers=cfg.num_workers,
+            collate_fn=collate_case_batch,
+            generator=gen,
+            pin_memory=(device.type == "cuda"),
+        )
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=1,
+            shuffle=False,
+            num_workers=cfg.num_workers,
+            collate_fn=collate_case_batch,
+            pin_memory=(device.type == "cuda"),
+        )
+
         model.train()
         train_losses: list[float] = []
         train_dices: list[float] = []
 
         for batch in train_loader:
-            images = batch["image"].to(device, non_blocking=True)  # type: ignore[union-attr]
-            masks = batch["mask"].to(device, non_blocking=True)  # type: ignore[union-attr]
+            images_obj = batch["image"]
+            masks_obj = batch["mask"]
+            if not isinstance(images_obj, torch.Tensor) or not isinstance(masks_obj, torch.Tensor):
+                raise TypeError("Expected 'image' and 'mask' batch entries to be torch.Tensor")
+            images = images_obj.to(device, non_blocking=True)
+            masks = masks_obj.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
 
             with torch.amp.autocast(device_type=device.type, enabled=use_amp):
@@ -282,8 +449,8 @@ def train_branch_c(cfg: BranchCTrainConfig) -> dict[str, object]:
 
             train_losses.append(float(loss.detach().item()))
             with torch.no_grad():
-                probs = torch.sigmoid(logits).detach().cpu().numpy()
-                gt_np = masks.detach().cpu().numpy()
+                probs = torch.sigmoid(logits).detach().float().cpu().numpy()
+                gt_np = masks.detach().float().cpu().numpy()
                 for b_idx in range(probs.shape[0]):
                     train_dices.append(
                         compute_dice(probs[b_idx, 0] >= cfg.threshold, gt_np[b_idx, 0] > 0.5)
@@ -294,14 +461,18 @@ def train_branch_c(cfg: BranchCTrainConfig) -> dict[str, object]:
         val_dices: list[float] = []
         with torch.no_grad():
             for batch in val_loader:
-                images = batch["image"].to(device, non_blocking=True)  # type: ignore[union-attr]
-                masks = batch["mask"].to(device, non_blocking=True)  # type: ignore[union-attr]
+                images_obj = batch["image"]
+                masks_obj = batch["mask"]
+                if not isinstance(images_obj, torch.Tensor) or not isinstance(masks_obj, torch.Tensor):
+                    raise TypeError("Expected 'image' and 'mask' batch entries to be torch.Tensor")
+                images = images_obj.to(device, non_blocking=True)
+                masks = masks_obj.to(device, non_blocking=True)
                 with torch.amp.autocast(device_type=device.type, enabled=use_amp):
                     logits = model(images)
                     loss = criterion(logits, masks)
                 val_losses.append(float(loss.detach().item()))
-                probs = torch.sigmoid(logits).detach().cpu().numpy()
-                gt_np = masks.detach().cpu().numpy()
+                probs = torch.sigmoid(logits).detach().float().cpu().numpy()
+                gt_np = masks.detach().float().cpu().numpy()
                 val_dices.append(compute_dice(probs[0, 0] >= cfg.threshold, gt_np[0, 0] > 0.5))
 
         current_lr = float(optimizer.param_groups[0]["lr"])
@@ -325,15 +496,19 @@ def train_branch_c(cfg: BranchCTrainConfig) -> dict[str, object]:
             f"lr={current_lr:.2e} ({elapsed:.1f}s)"
         )
 
-        if epoch_row["val_dice"] > best_val_dice:
+        if float(epoch_row["val_dice"]) > best_val_dice:
             best_val_dice = float(epoch_row["val_dice"])
             best_epoch = epoch
             _save_checkpoint(
                 best_ckpt_path,
                 model=model,
                 optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
                 epoch=epoch,
-                val_dice=best_val_dice,
+                val_dice=float(epoch_row["val_dice"]),
+                best_val_dice=best_val_dice,
+                best_epoch=best_epoch,
                 manifest_sha256=manifest_sha256,
                 cfg=cfg,
                 cfg_sha256=cfg_sha256,
@@ -343,22 +518,36 @@ def train_branch_c(cfg: BranchCTrainConfig) -> dict[str, object]:
             last_ckpt_path,
             model=model,
             optimizer=optimizer,
+            scheduler=scheduler,
+            scaler=scaler,
             epoch=epoch,
             val_dice=float(epoch_row["val_dice"]),
+            best_val_dice=best_val_dice,
+            best_epoch=best_epoch,
             manifest_sha256=manifest_sha256,
             cfg=cfg,
             cfg_sha256=cfg_sha256,
         )
 
-    csv_path = output_dir / "metrics_history.csv"
-    with csv_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(history[0].keys()))
-        writer.writeheader()
-        writer.writerows(history)
+        _write_history_files(
+            output_dir=output_dir,
+            history=history,
+            manifest_sha256=manifest_sha256,
+            cfg_sha256=cfg_sha256,
+            cfg=cfg,
+            device=device,
+            use_amp=use_amp,
+            best_epoch=best_epoch,
+            best_val_dice=best_val_dice,
+            best_ckpt_path=best_ckpt_path,
+            last_ckpt_path=last_ckpt_path,
+            completed=(epoch == cfg.epochs),
+        )
 
-    summary: dict[str, object] = {
+    return {
         "branch": "branch_c",
         "smoke_test": cfg.smoke_test,
+        "completed": True,
         "manifest_sha256": manifest_sha256,
         "config_sha256": cfg_sha256,
         "device": str(device),
@@ -368,10 +557,7 @@ def train_branch_c(cfg: BranchCTrainConfig) -> dict[str, object]:
         "best_checkpoint": best_ckpt_path.as_posix(),
         "last_checkpoint": last_ckpt_path.as_posix(),
         "history": history,
-        "completed_utc": datetime.now(timezone.utc).isoformat(),
     }
-    write_json(output_dir / "metrics_history.json", summary)
-    return summary
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -396,6 +582,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resnet18-weights", type=Path, default=None)
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument(
+        "--resume",
+        type=str,
+        default=None,
+        help="Path to checkpoint (.pt) or 'auto' to resume from <output-dir>/last_checkpoint.pt",
+    )
     return parser.parse_args(argv)
 
 
@@ -426,7 +618,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         bce_weight=args.bce_weight,
         crop_shape=(int(crop_shape[0]), int(crop_shape[1]), int(crop_shape[2])),
         dropout_p=args.dropout_p,
-        norm_type=args.norm_type,
+        norm_type=cast(NormType, args.norm_type),
         amp=args.amp,
         device=args.device,
         num_workers=args.num_workers,
@@ -435,11 +627,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         resnet18_weights=(args.resnet18_weights.as_posix() if args.resnet18_weights else None),
         smoke_test=args.smoke_test,
         threshold=args.threshold,
+        resume=args.resume,
     )
     summary = train_branch_c(cfg)
+    best_val_dice = float(cast(float, summary["best_val_dice"]))
     print(
         f"Training complete. Best epoch={summary['best_epoch']} "
-        f"best_val_dice={summary['best_val_dice']:.4f} "
+        f"best_val_dice={best_val_dice:.4f} "
         f"checkpoint={summary['best_checkpoint']}"
     )
     return 0

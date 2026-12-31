@@ -1,5 +1,6 @@
-# Virtual environments & caches
+# Virtual environments, caches & local IDE config
 .venv/
+.vscode/
 __pycache__/
 *.py[cod]
 .pytest_cache/
